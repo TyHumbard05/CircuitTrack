@@ -101,3 +101,31 @@ CREATE TABLE supplier_part (
     supplier_price DOUBLE PRECISION NOT NULL CHECK (supplier_price >= 0),
     PRIMARY KEY (supplier_id, part_id)
 );
+
+-- Demo data: the same fictional records used by app.seed.
+BEGIN;
+INSERT INTO device_type (type_name, description) VALUES
+('Game Console','Home and handheld game systems'),('Laptop','Portable computers'),('Phone','Smartphones'),('Tablet','Tablet computers');
+INSERT INTO customer (first_name,last_name,email,street,city,state,zip_code) VALUES
+('Jane','Smith','jane@example.com','101 Main St','Rolla','MO','65401'),
+('Alex','Brown','alex@example.com','25 Pine Rd','Rolla','MO','65401'),
+('Sam','Lee','sam@example.com','88 Oak Ave','St. James','MO','65559');
+INSERT INTO customer_phone VALUES (1,'555-123-4567'),(2,'555-222-1000'),(3,'555-333-2000');
+INSERT INTO technician (first_name,last_name,email,specialty) VALUES
+('Avery','Cole','avery@circuittrack.local','Game consoles'),
+('Morgan','Diaz','morgan@circuittrack.local','Laptops and phones');
+INSERT INTO device (customer_id,device_type_id,brand,model,serial_number) VALUES
+(1,1,'Nintendo','Switch Lite','SWL-10001'),(2,2,'Apple','MacBook Pro','MBP-20002'),(3,1,'Sony','PlayStation 5','PS5-30003');
+INSERT INTO repair_job (device_id,date_received,problem_description,status,completion_date,labor_cost) VALUES
+(1,'2026-09-20','Broken joystick and cracked screen','Diagnosing',NULL,25.00),
+(2,'2026-09-18','Does not charge reliably','Waiting for Parts',NULL,40.00),
+(3,'2026-09-10','Overheats after 20 minutes','Completed','2026-09-15',60.00);
+INSERT INTO part (part_name,description,unit_cost,quantity_in_stock) VALUES
+('Switch Joystick','Replacement analog stick',8.00,8),('USB-C Port','Replacement charging port',4.50,5),('Thermal Paste','High performance thermal compound',7.50,12);
+INSERT INTO supplier (supplier_name,email,phone_number) VALUES
+('TechParts Supply','sales@techparts.example','555-700-1000'),('Repair Components','orders@repaircomponents.example','555-700-2000');
+INSERT INTO supplier_part VALUES (1,1,7.25),(2,1,7.80),(1,2,4.00),(2,3,6.90);
+INSERT INTO repair_technician VALUES (1,1,1.5),(2,2,2.0),(3,1,2.5);
+INSERT INTO diagnostic_step VALUES (1,1,1,'Tested left joystick input','Left stick failed to register correctly','2026-09-21');
+INSERT INTO repair_part VALUES (1,1,1,8.00);
+COMMIT;
