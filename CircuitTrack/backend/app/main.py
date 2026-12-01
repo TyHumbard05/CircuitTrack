@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from .db import SessionLocal, init_db
 from .models import (
     Customer, CustomerPhone, Device, DeviceType, DiagnosticStep,
-    Part, RepairJob, RepairPart, RepairTechnician, Technician
+    Part, RepairJob, RepairPart, RepairTechnician, Technician, Supplier, SupplierPart
 )
 from .seed import seed_database
 
@@ -41,6 +41,8 @@ class CustomerCreate(BaseModel):
     first_name: str
     last_name: str
     email: Optional[str] = None
+    street: Optional[str] = None
+    zip_code: Optional[str] = None
     city: Optional[str] = None
     state: Optional[str] = None
     phone_numbers: list[str] = []
@@ -102,6 +104,7 @@ def dashboard():
             "waiting_for_parts": session.scalar(
                 select(func.count()).select_from(RepairJob).where(RepairJob.status == "Waiting for Parts")
             ) or 0,
+            "low_stock_parts": session.scalar(select(func.count()).select_from(Part).where(Part.quantity_in_stock <= 5)) or 0,
             "completed_repairs": session.scalar(
                 select(func.count()).select_from(RepairJob).where(RepairJob.status == "Completed")
             ) or 0,
@@ -161,11 +164,13 @@ def list_customers(q: Optional[str] = None):
         if q:
             return mappings(session, """
                 SELECT * FROM customer
-                WHERE lower(first_name) LIKE lower(:q)
+                WHERE CAST(customer_id AS varchar) = :exact
+                   OR lower(first_name || ' ' || last_name) LIKE lower(:q)
+                   OR lower(first_name) LIKE lower(:q)
                    OR lower(last_name) LIKE lower(:q)
                    OR lower(COALESCE(email,'')) LIKE lower(:q)
                 ORDER BY last_name, first_name
-            """, {"q": f"%{q}%"})
+            """, {"q": f"%{q}%", "exact": q.strip()})
         return mappings(session, "SELECT * FROM customer ORDER BY last_name, first_name")
     finally:
         session.close()
@@ -178,6 +183,8 @@ def create_customer(data: CustomerCreate):
             first_name=data.first_name.strip(),
             last_name=data.last_name.strip(),
             email=data.email,
+            street=data.street,
+            zip_code=data.zip_code,
             city=data.city,
             state=data.state.upper() if data.state else None,
         )
@@ -351,6 +358,8 @@ def list_repairs(status: Optional[str] = None):
 def create_repair(data: RepairCreate):
     if data.status not in VALID_STATUSES:
         raise HTTPException(400, "Invalid repair status")
+    if data.date_received > date.today():
+        raise HTTPException(400, "Received date cannot be in the future")
     if data.labor_cost < 0:
         raise HTTPException(400, "Labor cost cannot be negative")
 
@@ -364,6 +373,7 @@ def create_repair(data: RepairCreate):
             problem_description=data.problem_description.strip(),
             status=data.status,
             labor_cost=data.labor_cost,
+            completion_date=date.today() if data.status == "Completed" else None,
         )
         session.add(repair)
         session.commit()
@@ -382,8 +392,11 @@ def update_repair_status(repair_id: int, data: RepairStatusUpdate):
         repair = session.get(RepairJob, repair_id)
         if not repair:
             raise HTTPException(404, "Repair not found")
+        if data.status == "Completed":
+            repair.completion_date = repair.completion_date or date.today()
+        else:
+            repair.completion_date = None
         repair.status = data.status
-        repair.completion_date = date.today() if data.status == "Completed" else None
         session.commit()
         return {"updated": True}
     finally:
@@ -534,6 +547,113 @@ def repair_details(repair_id: int):
         }
     finally:
         session.close()
+
+
+class SupplierCreate(BaseModel):
+    supplier_name: str = Field(min_length=1, max_length=100)
+    email: Optional[str] = None
+    phone_number: Optional[str] = None
+
+class SupplierQuote(BaseModel):
+    supplier_id: int
+    part_id: int
+    supplier_price: float = Field(ge=0)
+
+@app.get("/api/suppliers")
+def list_suppliers():
+    with SessionLocal() as session:
+        return mappings(session, "SELECT * FROM supplier ORDER BY supplier_name")
+
+@app.post("/api/suppliers", status_code=201)
+def create_supplier(data: SupplierCreate):
+    with SessionLocal() as session:
+        supplier = Supplier(**data.model_dump())
+        session.add(supplier)
+        session.commit()
+        return {"supplier_id": supplier.supplier_id}
+
+@app.put("/api/suppliers/{supplier_id}")
+def update_supplier(supplier_id: int, data: SupplierCreate):
+    with SessionLocal() as session:
+        supplier = session.get(Supplier, supplier_id)
+        if not supplier:
+            raise HTTPException(404, "Supplier not found")
+        for key, value in data.model_dump().items():
+            setattr(supplier, key, value)
+        session.commit()
+        return {"updated": True}
+
+@app.put("/api/parts/{part_id}")
+def update_part(part_id: int, data: PartCreate):
+    if data.unit_cost < 0 or data.quantity_in_stock < 0 or not data.part_name.strip():
+        raise HTTPException(400, "Valid name, cost and inventory are required")
+    with SessionLocal() as session:
+        part = session.get(Part, part_id)
+        if not part:
+            raise HTTPException(404, "Part not found")
+        for key, value in data.model_dump().items():
+            setattr(part, key, value)
+        session.commit()
+        return {"updated": True}
+
+@app.get("/api/parts/{part_id}/suppliers")
+def part_suppliers(part_id: int):
+    with SessionLocal() as session:
+        if not session.get(Part, part_id):
+            raise HTTPException(404, "Part not found")
+        return mappings(session, """
+            SELECT s.*, sp.supplier_price FROM supplier_part sp
+            JOIN supplier s ON s.supplier_id = sp.supplier_id
+            WHERE sp.part_id = :id ORDER BY sp.supplier_price
+        """, {"id": part_id})
+
+@app.put("/api/supplier-quotes")
+def save_supplier_quote(data: SupplierQuote):
+    with SessionLocal() as session:
+        if not session.get(Supplier, data.supplier_id) or not session.get(Part, data.part_id):
+            raise HTTPException(404, "Supplier or part not found")
+        quote = session.get(SupplierPart, (data.supplier_id, data.part_id))
+        if quote:
+            quote.supplier_price = data.supplier_price
+        else:
+            session.add(SupplierPart(**data.model_dump()))
+        session.commit()
+        return {"saved": True}
+
+@app.get("/api/reports/workload")
+def technician_workload():
+    with SessionLocal() as session:
+        return mappings(session, """
+            SELECT t.technician_id, t.first_name || ' ' || t.last_name AS technician_name,
+                   COUNT(CASE WHEN r.status <> 'Completed' THEN 1 END) AS active_repairs,
+                   COALESCE(SUM(rt.hours_worked), 0) AS total_hours
+            FROM technician t
+            LEFT JOIN repair_technician rt ON rt.technician_id = t.technician_id
+            LEFT JOIN repair_job r ON r.repair_id = rt.repair_id
+            GROUP BY t.technician_id, t.first_name, t.last_name
+            ORDER BY active_repairs DESC, technician_name
+        """)
+
+@app.get("/api/devices/{device_id}/history")
+def device_history(device_id: int):
+    with SessionLocal() as session:
+        devices = mappings(session, """
+            SELECT d.*, dt.type_name, c.first_name || ' ' || c.last_name AS customer_name
+            FROM device d JOIN device_type dt ON dt.device_type_id = d.device_type_id
+            JOIN customer c ON c.customer_id = d.customer_id WHERE d.device_id = :id
+        """, {"id": device_id})
+        if not devices:
+            raise HTTPException(404, "Device not found")
+        repairs = mappings(session, """
+            SELECT * FROM repair_job WHERE device_id = :id ORDER BY date_received DESC, repair_id DESC
+        """, {"id": device_id})
+        for repair in repairs:
+            repair["diagnostics"] = mappings(session, """
+                SELECT ds.*, t.first_name || ' ' || t.last_name AS technician_name
+                FROM diagnostic_step ds JOIN technician t ON t.technician_id = ds.technician_id
+                WHERE ds.repair_id = :id ORDER BY ds.step_number
+            """, {"id": repair["repair_id"]})
+        return {"device": devices[0], "repairs": repairs}
 
 # In production Docker builds the React frontend into /app/frontend_dist.
 # Mount it last so /api/* routes continue to take precedence.
