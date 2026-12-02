@@ -23,3 +23,7 @@ frontend/dist/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Generated work files
+tmp/
+output/

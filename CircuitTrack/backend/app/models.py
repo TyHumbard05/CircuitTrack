@@ -1,6 +1,6 @@
 from sqlalchemy import (
-    CheckConstraint, Column, Date, Float, ForeignKey, Integer,
-    String, Text, UniqueConstraint
+    CheckConstraint, Column, Date, ForeignKey, Integer, Numeric,
+    String, Text
 )
 from .db import Base
 
@@ -62,7 +62,7 @@ class RepairJob(Base):
     problem_description = Column(Text, nullable=False)
     status = Column(String(30), nullable=False)
     completion_date = Column(Date)
-    labor_cost = Column(Float, nullable=False, default=0)
+    labor_cost = Column(Numeric(10, 2), nullable=False, default=0)
     __table_args__ = (
         CheckConstraint(
             "status IN ('Received','Diagnosing','Waiting for Parts','Repairing','Completed')",
@@ -80,7 +80,7 @@ class Part(Base):
     part_id = Column(Integer, primary_key=True, autoincrement=True)
     part_name = Column(String(100), nullable=False)
     description = Column(String(255))
-    unit_cost = Column(Float, nullable=False)
+    unit_cost = Column(Numeric(10, 2), nullable=False)
     quantity_in_stock = Column(Integer, nullable=False, default=0)
     __table_args__ = (
         CheckConstraint("unit_cost >= 0", name="ck_part_cost_nonnegative"),
@@ -118,7 +118,7 @@ class RepairTechnician(Base):
     technician_id = Column(
         Integer, ForeignKey("technician.technician_id", ondelete="RESTRICT"), primary_key=True
     )
-    hours_worked = Column(Float, nullable=False, default=0)
+    hours_worked = Column(Numeric(6, 2), nullable=False, default=0)
     __table_args__ = (
         CheckConstraint("hours_worked >= 0", name="ck_hours_nonnegative"),
     )
@@ -132,7 +132,7 @@ class RepairPart(Base):
         Integer, ForeignKey("part.part_id", ondelete="RESTRICT"), primary_key=True
     )
     quantity_used = Column(Integer, nullable=False)
-    price_at_time_of_repair = Column(Float, nullable=False)
+    price_at_time_of_repair = Column(Numeric(10, 2), nullable=False)
     __table_args__ = (
         CheckConstraint("quantity_used > 0", name="ck_repair_part_qty_positive"),
         CheckConstraint(
@@ -148,7 +148,7 @@ class SupplierPart(Base):
     part_id = Column(
         Integer, ForeignKey("part.part_id", ondelete="CASCADE"), primary_key=True
     )
-    supplier_price = Column(Float, nullable=False)
+    supplier_price = Column(Numeric(10, 2), nullable=False)
     __table_args__ = (
         CheckConstraint("supplier_price >= 0", name="ck_supplier_price_nonnegative"),
     )

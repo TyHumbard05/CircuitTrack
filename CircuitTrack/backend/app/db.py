@@ -1,8 +1,12 @@
 import os
 from contextlib import contextmanager
+from pathlib import Path
 
+from dotenv import load_dotenv
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
+
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 def normalize_database_url(url: str) -> str:
     # Neon/Render commonly provide postgresql:// or postgres:// URLs.

@@ -1,13 +1,14 @@
 import os
+from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select, text
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from .db import SessionLocal, init_db
@@ -17,7 +18,15 @@ from .models import (
 )
 from .seed import seed_database
 
-app = FastAPI(title="CircuitTrack API", version="0.2.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    if os.getenv("AUTO_SEED", "true").lower() in {"1", "true", "yes", "on"}:
+        seed_database()
+    yield
+
+
+app = FastAPI(title="CircuitTrack API", version="1.0.0", lifespan=lifespan)
 
 # Local Vite development runs on 5173. Production serves the React build
 # from FastAPI on the same origin, so CORS is not needed there.
@@ -31,58 +40,75 @@ app.add_middleware(
 
 VALID_STATUSES = {"Received", "Diagnosing", "Waiting for Parts", "Repairing", "Completed"}
 
-@app.on_event("startup")
-def startup():
-    init_db()
-    if os.getenv("AUTO_SEED", "true").lower() in {"1", "true", "yes", "on"}:
-        seed_database()
+NonBlank50 = Annotated[str, Field(min_length=1, max_length=50)]
+NonBlank80 = Annotated[str, Field(min_length=1, max_length=80)]
+NonBlank100 = Annotated[str, Field(min_length=1, max_length=100)]
+NonBlank500 = Annotated[str, Field(min_length=1, max_length=500)]
 
-class CustomerCreate(BaseModel):
-    first_name: str
-    last_name: str
-    email: Optional[str] = None
-    street: Optional[str] = None
-    zip_code: Optional[str] = None
-    city: Optional[str] = None
-    state: Optional[str] = None
-    phone_numbers: list[str] = []
+class CleanModel(BaseModel):
+    @field_validator("*", mode="before")
+    @classmethod
+    def strip_strings(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
-class DeviceCreate(BaseModel):
+class CustomerCreate(CleanModel):
+    first_name: NonBlank50
+    last_name: NonBlank50
+    email: Optional[str] = Field(default=None, max_length=100)
+    street: Optional[str] = Field(default=None, max_length=100)
+    zip_code: Optional[str] = Field(default=None, max_length=10)
+    city: Optional[str] = Field(default=None, max_length=50)
+    state: Optional[str] = Field(default=None, min_length=2, max_length=2)
+    phone_numbers: list[Annotated[str, Field(min_length=1, max_length=20)]] = Field(default_factory=list)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value):
+        if value and ("@" not in value or value.startswith("@") or value.endswith("@")):
+            raise ValueError("Enter a valid email address")
+        return value or None
+
+    @field_validator("phone_numbers")
+    @classmethod
+    def unique_phones(cls, value):
+        return list(dict.fromkeys(phone.strip() for phone in value if phone.strip()))
+
+class DeviceCreate(CleanModel):
     customer_id: int
     device_type_id: int
-    brand: str
-    model: str
-    serial_number: Optional[str] = None
+    brand: NonBlank50
+    model: NonBlank80
+    serial_number: Optional[str] = Field(default=None, max_length=100)
 
-class RepairCreate(BaseModel):
+class RepairCreate(CleanModel):
     device_id: int
     date_received: date = Field(default_factory=date.today)
-    problem_description: str
+    problem_description: NonBlank500
     status: str = "Received"
-    labor_cost: float = 0
+    labor_cost: float = Field(default=0, ge=0)
 
-class RepairStatusUpdate(BaseModel):
+class RepairStatusUpdate(CleanModel):
     status: str
 
 class TechnicianAssignment(BaseModel):
     technician_id: int
-    hours_worked: float = 0
+    hours_worked: float = Field(default=0, ge=0)
 
-class DiagnosticCreate(BaseModel):
+class DiagnosticCreate(CleanModel):
     technician_id: int
-    description: str
-    result: Optional[str] = None
+    description: NonBlank500
+    result: Optional[str] = Field(default=None, max_length=500)
     date_performed: date = Field(default_factory=date.today)
 
 class RepairPartCreate(BaseModel):
     part_id: int
-    quantity_used: int = 1
+    quantity_used: int = Field(default=1, gt=0)
 
-class PartCreate(BaseModel):
-    part_name: str
-    description: Optional[str] = None
-    unit_cost: float
-    quantity_in_stock: int = 0
+class PartCreate(CleanModel):
+    part_name: NonBlank100
+    description: Optional[str] = Field(default=None, max_length=255)
+    unit_cost: float = Field(ge=0)
+    quantity_in_stock: int = Field(default=0, ge=0)
 
 def mappings(session, sql, params=None):
     return [dict(row) for row in session.execute(text(sql), params or {}).mappings().all()]
@@ -238,17 +264,27 @@ def customer_history(customer_id: int):
         session.close()
 
 @app.get("/api/devices")
-def list_devices():
+def list_devices(q: Optional[str] = None):
     session = SessionLocal()
     try:
-        return mappings(session, """
+        sql = """
             SELECT d.*, c.first_name || ' ' || c.last_name AS customer_name,
                    dt.type_name
             FROM device d
             JOIN customer c ON c.customer_id = d.customer_id
             JOIN device_type dt ON dt.device_type_id = d.device_type_id
-            ORDER BY d.device_id DESC
-        """)
+        """
+        params = {}
+        if q and q.strip():
+            sql += """
+                WHERE CAST(d.device_id AS varchar) = :exact
+                   OR lower(d.brand || ' ' || d.model) LIKE lower(:q)
+                   OR lower(COALESCE(d.serial_number, '')) LIKE lower(:q)
+                   OR lower(c.first_name || ' ' || c.last_name) LIKE lower(:q)
+            """
+            params = {"exact": q.strip(), "q": f"%{q.strip()}%"}
+        sql += " ORDER BY d.device_id DESC"
+        return mappings(session, sql, params)
     finally:
         session.close()
 
@@ -287,10 +323,24 @@ def list_technicians():
         session.close()
 
 @app.get("/api/parts")
-def list_parts():
+def list_parts(q: Optional[str] = None, low_stock: Optional[int] = None):
     session = SessionLocal()
     try:
-        return mappings(session, "SELECT * FROM part ORDER BY part_name")
+        sql = "SELECT * FROM part"
+        clauses = []
+        params = {}
+        if q and q.strip():
+            clauses.append("(lower(part_name) LIKE lower(:q) OR lower(COALESCE(description,'')) LIKE lower(:q))")
+            params["q"] = f"%{q.strip()}%"
+        if low_stock is not None:
+            if low_stock < 0:
+                raise HTTPException(400, "Low-stock threshold cannot be negative")
+            clauses.append("quantity_in_stock <= :low_stock")
+            params["low_stock"] = low_stock
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY part_name"
+        return mappings(session, sql, params)
     finally:
         session.close()
 
@@ -334,7 +384,16 @@ def delete_part(part_id: int):
         session.close()
 
 @app.get("/api/repairs")
-def list_repairs(status: Optional[str] = None):
+def list_repairs(
+    status: Optional[str] = None,
+    q: Optional[str] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+):
+    if status and status not in VALID_STATUSES:
+        raise HTTPException(400, "Invalid repair status")
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(400, "Start date cannot be after end date")
     session = SessionLocal()
     try:
         sql = """
@@ -346,9 +405,26 @@ def list_repairs(status: Optional[str] = None):
             JOIN customer c ON c.customer_id = d.customer_id
         """
         params = {}
+        clauses = []
         if status:
-            sql += " WHERE r.status = :status"
+            clauses.append("r.status = :status")
             params["status"] = status
+        if q and q.strip():
+            clauses.append("""(
+                CAST(r.repair_id AS varchar) = :exact
+                OR lower(c.first_name || ' ' || c.last_name) LIKE lower(:q)
+                OR lower(d.brand || ' ' || d.model) LIKE lower(:q)
+                OR lower(r.problem_description) LIKE lower(:q)
+            )""")
+            params.update({"exact": q.strip(), "q": f"%{q.strip()}%"})
+        if start_date:
+            clauses.append("r.date_received >= :start_date")
+            params["start_date"] = start_date
+        if end_date:
+            clauses.append("r.date_received <= :end_date")
+            params["end_date"] = end_date
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY r.repair_id DESC"
         return mappings(session, sql, params)
     finally:
@@ -442,6 +518,11 @@ def add_diagnostic(repair_id: int, data: DiagnosticCreate):
             .where(DiagnosticStep.repair_id == repair_id)
         )
 
+        if data.date_performed < session.get(RepairJob, repair_id).date_received:
+            raise HTTPException(400, "Diagnostic date cannot be before the repair was received")
+        if data.date_performed > date.today():
+            raise HTTPException(400, "Diagnostic date cannot be in the future")
+
         session.add(DiagnosticStep(
             repair_id=repair_id,
             step_number=int(next_step),
@@ -450,7 +531,11 @@ def add_diagnostic(repair_id: int, data: DiagnosticCreate):
             result=data.result,
             date_performed=data.date_performed,
         ))
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError as exc:
+            session.rollback()
+            raise HTTPException(409, "The diagnostic step number changed; try again.") from exc
         return {"step_number": int(next_step)}
     finally:
         session.close()
@@ -463,7 +548,7 @@ def add_part_to_repair(repair_id: int, data: RepairPartCreate):
     session = SessionLocal()
     try:
         repair = session.get(RepairJob, repair_id)
-        part = session.get(Part, data.part_id)
+        part = session.get(Part, data.part_id, with_for_update=True)
         if not repair:
             raise HTTPException(404, "Repair not found")
         if not part:
@@ -483,8 +568,12 @@ def add_part_to_repair(repair_id: int, data: RepairPartCreate):
             ))
 
         part.quantity_in_stock -= data.quantity_used
-        session.commit()
-        return {"saved": True}
+        try:
+            session.commit()
+        except IntegrityError as exc:
+            session.rollback()
+            raise HTTPException(409, "Inventory changed while the part was being added; try again.") from exc
+        return {"saved": True, "remaining_stock": part.quantity_in_stock}
     finally:
         session.close()
 
@@ -549,10 +638,17 @@ def repair_details(repair_id: int):
         session.close()
 
 
-class SupplierCreate(BaseModel):
-    supplier_name: str = Field(min_length=1, max_length=100)
-    email: Optional[str] = None
-    phone_number: Optional[str] = None
+class SupplierCreate(CleanModel):
+    supplier_name: NonBlank100
+    email: Optional[str] = Field(default=None, max_length=100)
+    phone_number: Optional[str] = Field(default=None, max_length=20)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value):
+        if value and ("@" not in value or value.startswith("@") or value.endswith("@")):
+            raise ValueError("Enter a valid email address")
+        return value or None
 
 class SupplierQuote(BaseModel):
     supplier_id: int
@@ -569,7 +665,11 @@ def create_supplier(data: SupplierCreate):
     with SessionLocal() as session:
         supplier = Supplier(**data.model_dump())
         session.add(supplier)
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError as exc:
+            session.rollback()
+            raise HTTPException(400, "Supplier data violates a database constraint.") from exc
         return {"supplier_id": supplier.supplier_id}
 
 @app.put("/api/suppliers/{supplier_id}")
@@ -580,7 +680,11 @@ def update_supplier(supplier_id: int, data: SupplierCreate):
             raise HTTPException(404, "Supplier not found")
         for key, value in data.model_dump().items():
             setattr(supplier, key, value)
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError as exc:
+            session.rollback()
+            raise HTTPException(400, "Supplier data violates a database constraint.") from exc
         return {"updated": True}
 
 @app.put("/api/parts/{part_id}")
@@ -593,7 +697,11 @@ def update_part(part_id: int, data: PartCreate):
             raise HTTPException(404, "Part not found")
         for key, value in data.model_dump().items():
             setattr(part, key, value)
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError as exc:
+            session.rollback()
+            raise HTTPException(400, "Part data violates a database constraint.") from exc
         return {"updated": True}
 
 @app.get("/api/parts/{part_id}/suppliers")
@@ -633,6 +741,34 @@ def technician_workload():
             GROUP BY t.technician_id, t.first_name, t.last_name
             ORDER BY active_repairs DESC, technician_name
         """)
+
+@app.get("/api/reports/costs")
+def completed_repair_costs():
+    with SessionLocal() as session:
+        row = session.execute(text("""
+            SELECT COUNT(*) AS completed_count,
+                   ROUND(CAST(AVG(total_cost) AS numeric), 2) AS avg_cost,
+                   ROUND(CAST(MIN(total_cost) AS numeric), 2) AS min_cost,
+                   ROUND(CAST(MAX(total_cost) AS numeric), 2) AS max_cost,
+                   ROUND(CAST(SUM(total_cost) AS numeric), 2) AS total_revenue
+            FROM (
+                SELECT r.repair_id,
+                       r.labor_cost + COALESCE(SUM(
+                           rp.quantity_used * rp.price_at_time_of_repair
+                       ), 0) AS total_cost
+                FROM repair_job r
+                LEFT JOIN repair_part rp ON rp.repair_id = r.repair_id
+                WHERE r.status = 'Completed'
+                GROUP BY r.repair_id, r.labor_cost
+            ) totals
+        """)).mappings().first()
+        return dict(row) if row else {
+            "completed_count": 0,
+            "avg_cost": 0,
+            "min_cost": 0,
+            "max_cost": 0,
+            "total_revenue": 0,
+        }
 
 @app.get("/api/devices/{device_id}/history")
 def device_history(device_id: int):
